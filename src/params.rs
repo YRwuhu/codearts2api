@@ -22,6 +22,31 @@ use serde_json::{json, Map, Value};
 /// 注意 131072 是**输出**上限；模型的总上下文另见 `context_window`（1M）。
 pub const UPSTREAM_MAX_OUTPUT_TOKENS: i64 = 131_072;
 
+/// 上游单个请求体的硬上限：实测 10 MiB（10_485_760 字节）。
+///
+/// 请求体略小于 10 MiB 时正常返回 200；超过后上游不报 413，而是返回
+/// `InferHub.001001005.400 The request param is invalid`（与参数越界同一个
+/// 通用兜底码）。因此在本地先拦截，并返回可读的 413，客户端（例如
+/// pi-image-budget）就能识别并自动压缩/省略旧图后重试。
+///
+/// 实测：10MiB-512 字节通过，10MiB+512 字节返回 001001005。
+pub const UPSTREAM_MAX_REQUEST_BYTES: usize = 10 * 1024 * 1024;
+
+/// 请求体超限时给调用方的错误；未超限返回 `None`。
+///
+/// 文案保留 `413` / `request body limit is ... bytes` / `request too large`
+/// 这些通用关键词，方便下游客户端识别为请求体过大并自动降级。
+pub fn request_size_error(len: usize) -> Option<String> {
+    if len <= UPSTREAM_MAX_REQUEST_BYTES {
+        return None;
+    }
+    Some(format!(
+        "请求体 {len} 字节超过上游请求体上限（request body limit is {} bytes / 10MB）。\
+         request too large：请压缩图片、减少历史图片，或调低客户端的图片预算后重试。",
+        UPSTREAM_MAX_REQUEST_BYTES
+    ))
+}
+
 /// 把 max_* 系列字段统一成 max_tokens，并按模型上限裁剪。
 ///
 /// `cap` 是调用方拿到的模型上限；它只会在**低于**上游硬上限时生效
@@ -1264,6 +1289,15 @@ mod tests {
         let call = &b["messages"][1]["tool_calls"][0];
         assert_eq!(call["type"], json!("function"));
         assert_eq!(call["function"]["arguments"], json!("{\"a\":1}"));
+    }
+
+    #[test]
+    fn rejects_request_body_over_upstream_limit() {
+        assert!(request_size_error(UPSTREAM_MAX_REQUEST_BYTES).is_none());
+        let msg = request_size_error(UPSTREAM_MAX_REQUEST_BYTES + 1).unwrap();
+        assert!(msg.contains("10485760"), "应带上限数值：{msg}");
+        assert!(msg.contains("request body limit is"), "{msg}");
+        assert!(msg.contains("request too large"), "{msg}");
     }
 
     #[test]

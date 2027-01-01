@@ -163,6 +163,17 @@ Main branch (you will usually use this for PRs): master
 `scopes` 可选 `system` / `user` / `assistant` / `tool`；`replacement` 留空表示删除。
 匹配是纯字面量，不支持正则。
 
+## v0.9.2
+
+- 修复免费模型列表同步每轮刷 `HTTP 404 APIG.0101` 日志：与 CodeArts IDE 一致，先查
+  `/v1/benefit-gateway-config` 的 `enabled` 开关；未开通账号直接跳过 opengw 旧接口，
+  同步失败也只提示一次。
+- 修复 `InferHub.001001005.400` 在长会话带多张截图时仍出现：实测上游请求体上限为
+  10MiB（10_485_760 字节），超过即返回该通用参数码。现在发往上游前本地拦截，返回
+  明确的 `413 request_too_large`（含 `request body limit is 10485760 bytes` 与
+  `request too large`），便于 `pi-image-budget` 等客户端自动压缩/省略旧图后重试；
+  `001001005` 的错误提示也补充了 10MiB 请求体上限说明。
+
 ## v0.9.1
 
 - 修复上游 `InferHub.001001005.400 The request param is invalid` 不明原因失败：发往上游前统一规整参数，
