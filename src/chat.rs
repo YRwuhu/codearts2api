@@ -784,6 +784,24 @@ async fn run_for_model(
         }
     }
 
+    // 上游对超过 ~10MiB 的请求体只回通用 `001001005`，且该错误无法通过参数规整
+    // 收敛。在发请求前先本地拦截：返回明确的 413，既避免白跑上游，也让
+    // pi-image-budget 这类客户端能识别并自动压缩/省略旧图后重试。
+    if let Ok(bytes) = serde_json::to_vec(&req.body) {
+        if let Some(message) = params::request_size_error(bytes.len()) {
+            println!(
+                "[param] {model}: 请求体 {} 字节超过上游上限 {} 字节",
+                bytes.len(),
+                params::UPSTREAM_MAX_REQUEST_BYTES
+            );
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request_too_large",
+                message,
+            ));
+        }
+    }
+
     let started = std::time::Instant::now();
     let mut last: Option<ApiError> = None;
     // 内容审核误拦截的重试次数：跨账号累计，但始终原号重试（换号无意义）。
@@ -1458,7 +1476,9 @@ fn classify_failure(status: StatusCode, code: &str, msg: &str) -> Attempt {
                  max_tokens ≥ 1、n 只能为 1、temperature ∈ [0,2]、top_p ∈ (0,1]、\
                  presence_penalty / frequency_penalty ∈ [-2,2]、stop 为最多 5 项的数组、\
                  seed ∈ [0, 2147483647]、top_k ≥ 1、top_logprobs ∈ [0,20]、\
-                 tool_choice 只能是 none/auto/required。日志里已记录该请求的参数指纹。"
+                 tool_choice 只能是 none/auto/required；\
+                 带图长会话若请求体超过 10MB（10MiB）也会返回该码，\
+                 此时请压缩或减少历史图片。日志里已记录该请求的参数指纹。"
             )),
             switch_account: false,
         };

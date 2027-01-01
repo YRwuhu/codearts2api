@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -27,6 +28,12 @@ pub const MODEL_BUILTIN_URL: &str =
     "https://snap-access.cn-north-4.myhuaweicloud.com/v1/model/builtin";
 pub const OPENGW_CONFIG_URL: &str =
     "https://opengw.developer.huaweicloud.com/api/v1/gateway/config";
+/// 免费额度网关是否启用的前置检查（与 CodeArts IDE 行为一致）。
+///
+/// 未开通免费额度的账号这里返回 `{"enabled":false}`，此时不应再请求 opengw
+/// 的 gateway/config（旧接口在该环境下会返回 APIG.0101 404）。
+pub const BENEFIT_GATEWAY_CONFIG_URL: &str =
+    "https://snap-access.cn-north-4.myhuaweicloud.com/v1/benefit-gateway-config";
 
 pub const FALLBACK_AGENT_MODELS: [&str; 3] =
     ["openpangu-2.0-pro", "openpangu-2.0-flash", "GLM-5.2"];
@@ -217,6 +224,8 @@ pub struct Catalog {
     last_refresh_creds: std::sync::Mutex<Option<std::time::Instant>>,
     /// 自动与手动刷新共用一把锁，防止旧响应覆盖新目录。
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 免费模型同步失败只告警一次，避免每轮目录刷新都刷 404 日志。
+    benefit_failure_logged: AtomicBool,
 }
 
 impl Catalog {
@@ -252,6 +261,7 @@ impl Catalog {
             http,
             last_refresh_creds: std::sync::Mutex::new(None),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            benefit_failure_logged: AtomicBool::new(false),
         }
     }
 
@@ -524,6 +534,26 @@ impl Catalog {
         }
     }
 
+    /// 免费额度网关是否对该账号开启；接口异常按未开启处理。
+    async fn benefit_gateway_enabled(&self) -> bool {
+        let extra = [
+            ("agent-type", "PromptCenter"),
+            ("content-type", "application/json"),
+            ("x-language", "zh-cn"),
+            ("accept", "application/json"),
+        ];
+        match self
+            .signed_send("GET", BENEFIT_GATEWAY_CONFIG_URL, b"", &extra)
+            .await
+        {
+            Ok((200, text)) => serde_json::from_str::<Value>(&text)
+                .ok()
+                .map(|value| benefit_gateway_flag(&value))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
     /// 从 opengw 免费额度网关取模型列表；失败返回空。
     async fn refresh_benefit_models(&self) -> Vec<ModelInfo> {
         match self
@@ -531,6 +561,7 @@ impl Catalog {
             .await
         {
             Ok((200, text)) => {
+                self.benefit_failure_logged.store(false, Ordering::Relaxed);
                 let Ok(value) = serde_json::from_str::<Value>(&text) else {
                     return Vec::new();
                 };
@@ -565,15 +596,19 @@ impl Catalog {
                 out
             }
             Ok((status, text)) => {
-                eprintln!(
-                    "[{}] 免费模型列表同步失败（HTTP {status}）: {}",
-                    self.id,
-                    text.chars().take(200).collect::<String>()
-                );
+                if !self.benefit_failure_logged.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "[{}] 免费模型列表同步失败（HTTP {status}）: {}",
+                        self.id,
+                        text.chars().take(200).collect::<String>()
+                    );
+                }
                 Vec::new()
             }
             Err(e) => {
-                eprintln!("[{}] 免费模型列表同步失败: {e}", self.id);
+                if !self.benefit_failure_logged.swap(true, Ordering::Relaxed) {
+                    eprintln!("[{}] 免费模型列表同步失败: {e}", self.id);
+                }
                 Vec::new()
             }
         }
@@ -851,7 +886,12 @@ impl Catalog {
         }
 
         // 免费模型不在 AgentCenter 列表里，从网关补；拿不到时按配置决定是否兜底。
-        let benefit = self.refresh_benefit_models().await;
+        // 先按账号检查网关开关（未开通时 enabled=false，直接跳过，避免旧接口 404 刷屏）。
+        let benefit = if self.benefit_gateway_enabled().await {
+            self.refresh_benefit_models().await
+        } else {
+            Vec::new()
+        };
         if benefit.is_empty() && self.benefit_fallback {
             for id in BENEFIT_MODELS {
                 discovered.push(ModelInfo::new(id.to_string(), "benefit"));
@@ -937,6 +977,14 @@ impl Catalog {
             .map(|m| m.channel == "agent")
             .unwrap_or(false)
     }
+}
+
+/// 解析 `/v1/benefit-gateway-config` 的开关字段。
+fn benefit_gateway_flag(value: &Value) -> bool {
+    value
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// 多账号池：合并模型列表并按顺序提供故障切换。
@@ -1246,6 +1294,14 @@ mod tests {
     fn parses_builtin_model_shapes() {
         let value = json!({"builtinModels": [{"model_id": "kimi-k2.6-vl"}]});
         assert_eq!(builtin_model_values(&value).len(), 1);
+    }
+
+    #[test]
+    fn parses_benefit_gateway_enabled_flag() {
+        assert!(benefit_gateway_flag(&json!({"enabled": true})));
+        assert!(!benefit_gateway_flag(&json!({"enabled": false})));
+        assert!(!benefit_gateway_flag(&json!({})));
+        assert!(!benefit_gateway_flag(&json!(null)));
     }
 
     #[tokio::test]
